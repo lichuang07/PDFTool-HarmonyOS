@@ -9,6 +9,7 @@ import { Logger } from '../utils/Logger';
 import { toolInput, toolName } from '../utils/PdfTools';
 
 const TAG = 'EditorPage';
+let fontCopy: Promise<void> | null = null;
 
 /**
  * PDF 编辑器宿主页（V1.1 骨架）
@@ -35,6 +36,7 @@ struct Editor {
   /** 选文件阶段：0=已就绪（加载 Web 编辑器） 1=待选 PDF 2=待选签章图片 */
   @State pickStage: number = 0;
   @State loading: boolean = true;
+  @State fontCopyDone: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
   private bridge: PdfBridge | null = null;
 
@@ -58,8 +60,16 @@ struct Editor {
     }
     this.bridge = new PdfBridge(this.controller, AppContext.getContextOrNull(), this.getUIContext());
     // 把 rawfile 中文字体复制到沙箱，供 WebView 通过 bridge 读取（ArkWeb fetch/XHR 读 rawfile 会失败）
-    this.copyFontToSandbox().catch((e: Error) => {
-      Logger.error(TAG, `copyFontToSandbox failed: ${e.message}`);
+    // 快速退出再进入时复用正在进行的复制，避免并发写入同一文件。
+    if (!fontCopy) {
+      fontCopy = this.copyFontToSandbox().catch((e: Error) => {
+        Logger.error(TAG, `copyFontToSandbox failed: ${e.message}`);
+      }).finally(() => {
+        fontCopy = null;
+      });
+    }
+    fontCopy.then(() => {
+      this.fontCopyDone = true;
     });
   }
 
@@ -74,28 +84,43 @@ struct Editor {
     }
     const fontDir = `${ctx.filesDir}/fonts`;
     const libDir = `${ctx.filesDir}/web-lib`;
-    if (!fs.accessSync(fontDir)) { fs.mkdirSync(fontDir, true); }
-    if (!fs.accessSync(libDir)) { fs.mkdirSync(libDir, true); }
+    if (!await fs.access(fontDir)) { await fs.mkdir(fontDir, true); }
+    if (!await fs.access(libDir)) { await fs.mkdir(libDir, true); }
 
-    // 中文字体
-    const fontDest = `${fontDir}/SourceHanSansCN-Regular.otf`;
-    if (!fs.accessSync(fontDest)) {
-      const data = ctx.resourceManager.getRawFileContentSync('web/fonts/SourceHanSansCN-Regular.otf');
-      const file = fs.openSync(fontDest, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
-      fs.closeSync(file);
-      Logger.info(TAG, `font copied to sandbox: ${fontDest}, bytes=${data.length}`);
+    const fontDest: string = `${fontDir}/SourceHanSansCN-Regular.otf`;
+    if (!await fs.access(fontDest)) {
+      const data: Uint8Array = await ctx.resourceManager.getRawFileContent('web/fonts/SourceHanSansCN-Regular.otf');
+      await this.writeAsset(fontDest, data);
     }
 
-    // fontkit（UMD 过大，同步 script 加载可能失败；复制到沙箱供动态 file:// 加载兜底）
-    const fontkitDest = `${libDir}/fontkit.umd.js`;
-    if (!fs.accessSync(fontkitDest)) {
-      const kit = ctx.resourceManager.getRawFileContentSync('web/lib/fontkit.umd.js');
-      const file = fs.openSync(fontkitDest, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
-      fs.writeSync(file.fd, kit.buffer.slice(kit.byteOffset, kit.byteOffset + kit.byteLength));
-      fs.closeSync(file);
-      Logger.info(TAG, `fontkit copied to sandbox: ${fontkitDest}, bytes=${kit.length}`);
+    const fontkitDest: string = `${libDir}/fontkit.umd.js`;
+    if (!await fs.access(fontkitDest)) {
+      const kit: Uint8Array = await ctx.resourceManager.getRawFileContent('web/lib/fontkit.umd.js');
+      await this.writeAsset(fontkitDest, kit);
     }
+  }
+
+  private async writeAsset(dest: string, data: Uint8Array): Promise<void> {
+    // 完整写入后再改名，避免下次进入时把中断的复制当成有效缓存。
+    const temp: string = `${dest}.tmp`;
+    const file: fs.File = await fs.open(temp, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE | fs.OpenMode.TRUNC);
+    try {
+      const backing = data.buffer as ArrayBuffer;
+      const buffer: ArrayBuffer = data.byteOffset === 0 && data.byteLength === backing.byteLength
+        ? backing : backing.slice(data.byteOffset, data.byteOffset + data.byteLength);
+      const written: number = await fs.write(file.fd, buffer);
+      if (written !== data.byteLength) {
+        throw new Error(`Incomplete write: ${dest}, bytes=${written}`);
+      }
+    } finally {
+      try {
+        await fs.close(file);
+      } catch (e) {
+        Logger.warn(TAG, `close file failed: ${(e as Error).message}`);
+      }
+    }
+    await fs.rename(temp, dest);
+    Logger.info(TAG, `asset copied to sandbox: ${dest}, bytes=${data.length}`);
   }
 
   build() {
@@ -140,10 +165,10 @@ struct Editor {
       Stack() {
         if (this.pickStage > 0) {
           this.PickPanel()
-        } else if (this.isAnnotTool()) {
+        } else if (this.fontCopyDone && this.isAnnotTool()) {
           // 手写签名 / 高亮标注走独立交互式标注页（V1.3）
           this.AnnotWebView()
-        } else {
+        } else if (this.fontCopyDone) {
           this.EditorWebView()
         }
         if (this.loading && this.pickStage === 0) {

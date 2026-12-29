@@ -398,19 +398,31 @@ struct Reader {
         return; // 用户取消
       }
       const dstUri: string = result[0];
-      // 采用鸿蒙官方论坛验证可用的写法：源/目标都以 READ_WRITE|CREATE 打开，再用 copyFileSync(fd, fd)。
-      // 关键教训：dst 不可用 WRITE_ONLY|CREATE|TRUNC（本 SDK 在 URI 目标上会残留框架创建的空壳）；
-      //   也不可用自读自写（readSync+writeSync 多版实测均静默落空）。只有 READ_WRITE|CREATE + 直接
-      //   copyFileSync(fd, fd) 才能把字节真正落到选择器 URI。
-      const srcFile = fs.openSync(this.filePath, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-      const dstFile = fs.openSync(dstUri, fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE);
-      fs.copyFileSync(srcFile.fd, dstFile.fd);
-      fs.closeSync(srcFile);
-      fs.closeSync(dstFile);
+      // 保留选择器 URI 已验证的打开模式和 fd 到 fd 的复制方式，避免落盘为空。
+      const mode: number = fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE;
+      const srcFile: fs.File = await fs.open(this.filePath, mode);
+      try {
+        const dstFile: fs.File = await fs.open(dstUri, mode);
+        try {
+          await fs.copyFile(srcFile.fd, dstFile.fd);
+        } finally {
+          try {
+            await fs.close(dstFile);
+          } catch (e) {
+            Logger.warn(TAG, `close dstFile failed: ${(e as Error).message}`);
+          }
+        }
+      } finally {
+        try {
+          await fs.close(srcFile);
+        } catch (e) {
+          Logger.warn(TAG, `close srcFile failed: ${(e as Error).message}`);
+        }
+      }
 
       // 比对落盘大小与源大小，确认字节确实落盘
-      const srcStat = fs.statSync(this.filePath);
-      const dstStat = fs.statSync(dstUri);
+      const srcStat: fs.Stat = await fs.stat(this.filePath);
+      const dstStat: fs.Stat = await fs.stat(dstUri);
       Logger.info(TAG, `saveAs done: ${dstUri}, srcSize=${srcStat.size}, dstSize=${dstStat.size}`);
       if (dstStat.size !== srcStat.size) {
         this.showTip(`保存异常：大小不符(落${dstStat.size}/源${srcStat.size})`);
